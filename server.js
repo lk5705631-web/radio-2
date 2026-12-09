@@ -101,6 +101,10 @@ function releaseLine(lineId) {
 }
 
 // בדיקת בריאות השרת (ל-Render ולניטור)
+app.get("/", (req, res) => {
+  res.send("Radio server is running! Use /health to check status.");
+});
+
 app.get("/health", (req, res) => {
   res.json({ ok: true, status: "alive", timestamp: Date.now() });
 });
