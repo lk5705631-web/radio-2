@@ -1,14 +1,17 @@
 {
-  "name": "radio-shimon-server",
+  "name": "radio-2-server",
   "version": "1.0.0",
-  "description": "Real-time server for radio studio, lines 1-4, roles, and remote screen control",
+  "description": "Broadcast, lines, chat, and Drive folder bridge server for Radio Shimon",
   "main": "server.js",
   "scripts": {
     "start": "node server.js"
   },
   "dependencies": {
     "cors": "^2.8.5",
-    "express": "^4.19.2",
+    "express": "^4.21.2",
     "socket.io": "^4.7.5"
+  },
+  "engines": {
+    "node": ">=18.0.0"
   }
 }
