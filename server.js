@@ -15,28 +15,6 @@ const io = new Server(server, {
 const PORT = process.env.PORT || 3000;
 const APPS_SCRIPT_URL = process.env.APPS_SCRIPT_URL || "";
 
-// משתמשים ברירת מחדל (ניתן להחליף לסיסמאות משלך או לטעון ממשתני סביבה)
-const users = [
-  {
-    username: "admin",
-    password: process.env.ADMIN_PASSWORD || "1234",
-    role: "main_admin",
-    canCreateUsers: true
-  },
-  {
-    username: "producer1",
-    password: process.env.PRODUCER_PASSWORD || "1234",
-    role: "producer",
-    canCreateUsers: false
-  },
-  {
-    username: "broadcaster1",
-    password: process.env.BROADCASTER_PASSWORD || "1234",
-    role: "broadcaster",
-    canCreateUsers: false
-  }
-];
-
 const quotas = {
   broadcaster: { base: 3, tempExtra: 0, expiresAt: 0 },
   producer: { base: 2, tempExtra: 0, expiresAt: 0 }
@@ -86,6 +64,18 @@ function formatTimeNow() {
   return new Date().toLocaleTimeString("he-IL", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
 }
 
+async function callAppsScript(payload) {
+  if (!APPS_SCRIPT_URL) {
+    return { success: false, error: "חסרה כתובת APPS_SCRIPT_URL בשרת" };
+  }
+  const response = await fetch(APPS_SCRIPT_URL, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload)
+  });
+  return response.json();
+}
+
 // --- API Routes ---
 app.get("/api/status", (req, res) => {
   const st = getSystemState();
@@ -97,80 +87,60 @@ app.get("/api/status", (req, res) => {
   });
 });
 
-app.post("/api/login", (req, res) => {
-  const { username, password } = req.body || {};
-  const found = users.find((u) => u.username === username && u.password === password);
-  if (!found) {
-    return res.json({ success: false, error: "שם משתמש או סיסמה שגויים" });
+app.post("/api/login", async (req, res) => {
+  try {
+    const { username, password } = req.body || {};
+    const data = await callAppsScript({ action: "login", username, password });
+    return res.json(data);
+  } catch (_) {
+    return res.json({ success: false, error: "שגיאה בהתחברות מול גיליון המשתמשים" });
   }
-  return res.json({
-    success: true,
-    user: {
-      username: found.username,
-      role: found.role,
-      canCreateUsers: Boolean(found.canCreateUsers)
-    }
-  });
 });
 
-app.post("/api/users/list", (req, res) => {
-  const { requester } = req.body || {};
-  const reqUser = users.find((u) => u.username === requester);
-  if (!reqUser || reqUser.role !== "main_admin") {
-    return res.json({ success: false, error: "אין הרשאה לצפות במשתמשים" });
+app.post("/api/users/list", async (req, res) => {
+  try {
+    const { requester } = req.body || {};
+    const data = await callAppsScript({ action: "list_users", requester });
+    return res.json(data);
+  } catch (_) {
+    return res.json({ success: false, error: "שגיאה בטעינת המשתמשים מהגיליון" });
   }
-  return res.json({
-    success: true,
-    users: users.map((u) => ({
-      username: u.username,
-      role: u.role,
-      canCreateUsers: Boolean(u.canCreateUsers)
-    }))
-  });
 });
 
-app.post("/api/users/create", (req, res) => {
-  const { requester, newUsername, newPassword, newRole } = req.body || {};
-  const reqUser = users.find((u) => u.username === requester);
-  if (!reqUser || (reqUser.role !== "main_admin" && !reqUser.canCreateUsers)) {
-    return res.json({ success: false, error: "אין הרשאה ליצור משתמש" });
+app.post("/api/users/create", async (req, res) => {
+  try {
+    const { requester, newUsername, newPassword, newRole } = req.body || {};
+    const data = await callAppsScript({
+      action: "create_user",
+      requester,
+      newUsername,
+      newPassword,
+      newRole
+    });
+    return res.json(data);
+  } catch (_) {
+    return res.json({ success: false, error: "שגיאה ביצירת משתמש בגיליון" });
   }
-  if (!newUsername || !newPassword || !newRole) {
-    return res.json({ success: false, error: "יש למלא שם משתמש, סיסמה ותפקיד" });
-  }
-  if (users.some((u) => u.username === newUsername)) {
-    return res.json({ success: false, error: "שם המשתמש כבר קיים" });
-  }
-  if (reqUser.role !== "main_admin" && !["broadcaster", "producer"].includes(newRole)) {
-    return res.json({ success: false, error: "ניתן ליצור רק שדרן או מפיק" });
-  }
-  users.push({
-    username: newUsername,
-    password: newPassword,
-    role: newRole,
-    canCreateUsers: false
-  });
-  return res.json({ success: true });
 });
 
-app.post("/api/users/permission", (req, res) => {
-  const { requester, targetUser, allowCreate } = req.body || {};
-  const reqUser = users.find((u) => u.username === requester);
-  if (!reqUser || reqUser.role !== "main_admin") {
-    return res.json({ success: false, error: "רק מנהל ראשי יכול לשנות הרשאות" });
+app.post("/api/users/permission", async (req, res) => {
+  try {
+    const { requester, targetUser, allowCreate } = req.body || {};
+    const data = await callAppsScript({
+      action: "set_permission",
+      requester,
+      targetUser,
+      allowCreate
+    });
+    return res.json(data);
+  } catch (_) {
+    return res.json({ success: false, error: "שגיאה בעדכון הרשאות בגיליון" });
   }
-  const target = users.find((u) => u.username === targetUser);
-  if (!target) {
-    return res.json({ success: false, error: "המשתמש לא נמצא" });
-  }
-  target.canCreateUsers = Boolean(allowCreate);
-  return res.json({ success: true });
 });
 
 app.post("/api/quotas/temp", (req, res) => {
   const { requester, roleType, extraCount, durationMinutes } = req.body || {};
-  const reqUser = users.find((u) => u.username === requester);
-  if (!reqUser || reqUser.role !== "main_admin") {
+  if (requester !== "admin" && !Array.from(connectedStaff.values()).some((u) => u.username === requester && u.role === "main_admin")) {
     return res.json({ success: false, error: "רק מנהל ראשי יכול לשנות מכסות" });
   }
   if (!quotas[roleType]) {
@@ -184,26 +154,10 @@ app.post("/api/quotas/temp", (req, res) => {
   return res.json({ success: true });
 });
 
-async function proxyToAppsScript(payload) {
-  if (!APPS_SCRIPT_URL) {
-    return {
-      success: true,
-      publicFolder: { id: "public_demo", name: "תיקייה_ציבורית_מעברונים", subfolders: [], files: [] },
-      personalFolder: { id: "personal_demo", name: `שדרן_${payload.username || "user"}`, subfolders: [], files: [] }
-    };
-  }
-  const response = await fetch(APPS_SCRIPT_URL, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload)
-  });
-  return response.json();
-}
-
 app.post("/api/folders/tree", async (req, res) => {
   try {
     const { username } = req.body || {};
-    const data = await proxyToAppsScript({ action: "get_tree", username });
+    const data = await callAppsScript({ action: "get_tree", username });
     return res.json(data);
   } catch (_) {
     return res.json({ success: false, error: "שגיאה בטעינת עץ התיקיות מהדרייב" });
@@ -213,7 +167,7 @@ app.post("/api/folders/tree", async (req, res) => {
 app.post("/api/folders/subfolder", async (req, res) => {
   try {
     const { parentFolderId, folderName } = req.body || {};
-    const data = await proxyToAppsScript({ action: "create_subfolder", parentFolderId, folderName });
+    const data = await callAppsScript({ action: "create_subfolder", parentFolderId, folderName });
     return res.json(data);
   } catch (_) {
     return res.json({ success: false, error: "שגיאה ביצירת תת-תיקייה בדרייב" });
