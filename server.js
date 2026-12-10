@@ -87,6 +87,16 @@ function formatTimeNow() {
 }
 
 // --- API Routes ---
+app.get("/api/status", (req, res) => {
+  const st = getSystemState();
+  res.json({
+    success: true,
+    isBroadcastStopped: st.isBroadcastStopped,
+    liveBroadcasters: st.liveBroadcasters,
+    liveProducers: st.liveProducers
+  });
+});
+
 app.post("/api/login", (req, res) => {
   const { username, password } = req.body || {};
   const found = users.find((u) => u.username === username && u.password === password);
@@ -418,4 +428,3 @@ io.on("connection", (socket) => {
 server.listen(PORT, () => {
   console.log(`Radio Shimon server running on port ${PORT}`);
 });
-
