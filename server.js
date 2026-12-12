@@ -1,11 +1,12 @@
 const express = require("express");
 const http = require("http");
+const { Readable } = require("stream");
 const { Server } = require("socket.io");
 const cors = require("cors");
 
 const app = express();
 app.use(cors());
-app.use(express.json());
+app.use(express.json({ limit: "30mb" }));
 
 const server = http.createServer(app);
 const io = new Server(server, {
@@ -28,6 +29,7 @@ async function callAppsScript(payload) {
 
 const BASE_MAX_PRODUCERS = 2;
 const BASE_MAX_BROADCASTER = 3;
+const LINE_IDS = [1, 2, 3, 4, 5, 6];
 
 let tempExtraProducers = 0;
 let tempExtraBroadcasters = 0;
@@ -36,16 +38,27 @@ let tempBroadcasterTimer = null;
 
 let isBroadcastStopped = false;
 let nowPlayingTrack = "";
+let nowPlayingArtist = "לא ידוע";
+let nowPlayingAlbum = "לא ידוע";
+let peakListeners = 0;
+let studioVideoActive = false;
+let studioVideoMode = "none"; // "none" | "camera" | "screen"
 let schedulesList = [];
 
 const connectedStaff = new Map();
+const connectedListeners = new Map();
 const waitingCallers = [];
-const callLines = {
-  1: { id: 1, status: "free", callerSocketId: null, callerName: "", callerTopic: "", mutedForBroadcaster: false },
-  2: { id: 2, status: "free", callerSocketId: null, callerName: "", callerTopic: "", mutedForBroadcaster: false },
-  3: { id: 3, status: "free", callerSocketId: null, callerName: "", callerTopic: "", mutedForBroadcaster: false },
-  4: { id: 4, status: "free", callerSocketId: null, callerName: "", callerTopic: "", mutedForBroadcaster: false }
-};
+const callLines = {};
+for (const id of LINE_IDS) {
+  callLines[id] = {
+    id,
+    status: "free", // "free" | "green_room" | "screening_producer" | "with_broadcaster"
+    callerSocketId: null,
+    callerName: "",
+    callerTopic: "",
+    mutedForBroadcaster: false
+  };
+}
 
 function getLiveCounts() {
   let liveProducers = 0;
@@ -69,10 +82,19 @@ function getEffectiveLimits() {
 function buildPublicState() {
   const counts = getLiveCounts();
   const limits = getEffectiveLimits();
+  if (connectedListeners.size > peakListeners) {
+    peakListeners = connectedListeners.size;
+  }
   return {
     isBroadcastStopped,
     nowPlayingTrack,
+    nowPlayingArtist: nowPlayingArtist || "לא ידוע",
+    nowPlayingAlbum: nowPlayingAlbum || "לא ידוע",
+    studioVideoActive,
+    studioVideoMode,
     schedules: schedulesList,
+    liveListeners: connectedListeners.size,
+    peakListeners,
     liveProducers: counts.liveProducers,
     liveBroadcasters: counts.liveBroadcasters,
     maxProducers: limits.maxProducers,
@@ -113,6 +135,71 @@ app.get("/", (req, res) => {
 
 app.get("/api/status", (req, res) => {
   res.json(buildPublicState());
+});
+
+app.get("/api/drive/stream/:fileId", async (req, res) => {
+  try {
+    const cleanId = String(req.params.fileId || "").replace(/[^a-zA-Z0-9_-]/g, "");
+    if (!cleanId) {
+      return res.status(400).send("Invalid file ID");
+    }
+
+    const rangeHeader = req.headers.range;
+    const forwardHeaders = { "User-Agent": "Mozilla/5.0" };
+    if (rangeHeader) forwardHeaders["Range"] = rangeHeader;
+
+    const candidates = [
+      `https://drive.usercontent.google.com/download?id=${encodeURIComponent(cleanId)}&export=download&confirm=t`,
+      `https://drive.google.com/uc?export=download&confirm=t&id=${encodeURIComponent(cleanId)}`
+    ];
+
+    let upstream = null;
+    for (const url of candidates) {
+      const r = await fetch(url, { headers: forwardHeaders, redirect: "follow" });
+      const cType = String(r.headers.get("content-type") || "").toLowerCase();
+      if (r.ok && !cType.includes("text/html")) {
+        upstream = r;
+        break;
+      }
+    }
+
+    if (upstream && upstream.body) {
+      res.setHeader("Access-Control-Allow-Origin", "*");
+      res.setHeader("Content-Type", upstream.headers.get("content-type") || "audio/mpeg");
+      const contentLength = upstream.headers.get("content-length");
+      const contentRange = upstream.headers.get("content-range");
+      const acceptRanges = upstream.headers.get("accept-ranges");
+      if (contentLength) res.setHeader("Content-Length", contentLength);
+      if (contentRange) res.setHeader("Content-Range", contentRange);
+      if (acceptRanges) res.setHeader("Accept-Ranges", acceptRanges);
+      res.status(upstream.status);
+      Readable.fromWeb(upstream.body).pipe(res);
+      return;
+    }
+
+    const fallback = await callAppsScript({ action: "get_file_audio", fileId: cleanId });
+    if (fallback && fallback.success && fallback.base64) {
+      const buf = Buffer.from(fallback.base64, "base64");
+      res.setHeader("Access-Control-Allow-Origin", "*");
+      res.setHeader("Content-Type", fallback.mimeType || "audio/mpeg");
+      res.setHeader("Content-Length", buf.length);
+      res.status(200).send(buf);
+      return;
+    }
+
+    res.status(502).send("Unable to stream Drive audio");
+  } catch (err) {
+    res.status(500).send(err.message || "Stream proxy error");
+  }
+});
+
+app.post("/api/drive/upload", async (req, res) => {
+  try {
+    const data = await callAppsScript({ action: "upload_audio_file", ...req.body });
+    res.json(data);
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
 });
 
 app.post("/api/login", async (req, res) => {
@@ -184,10 +271,7 @@ app.post("/api/schedules/list", async (req, res) => {
 
 app.post("/api/schedules/add", async (req, res) => {
   try {
-    const data = await callAppsScript({
-      action: "add_schedule_slot",
-      ...req.body
-    });
+    const data = await callAppsScript({ action: "add_schedule_slot", ...req.body });
     if (data && data.success && Array.isArray(data.schedules)) {
       schedulesList = data.schedules;
       io.emit("schedules_updated", { schedules: schedulesList });
@@ -202,11 +286,7 @@ app.post("/api/schedules/add", async (req, res) => {
 app.post("/api/schedules/delete", async (req, res) => {
   try {
     const { requester, slotId } = req.body;
-    const data = await callAppsScript({
-      action: "delete_schedule_slot",
-      requester,
-      slotId
-    });
+    const data = await callAppsScript({ action: "delete_schedule_slot", requester, slotId });
     if (data && data.success && Array.isArray(data.schedules)) {
       schedulesList = data.schedules;
       io.emit("schedules_updated", { schedules: schedulesList });
@@ -271,6 +351,25 @@ app.post("/api/quotas/temp", (req, res) => {
 
 io.on("connection", (socket) => {
   socket.emit("system_state", buildPublicState());
+
+  socket.on("listener_join", ({ name } = {}) => {
+    connectedListeners.set(socket.id, {
+      socketId: socket.id,
+      name: String(name || "מאזין").slice(0, 40),
+      joinedAt: Date.now()
+    });
+    if (connectedListeners.size > peakListeners) {
+      peakListeners = connectedListeners.size;
+    }
+    broadcastSystemState();
+  });
+
+  socket.on("listener_leave", () => {
+    if (connectedListeners.has(socket.id)) {
+      connectedListeners.delete(socket.id);
+      broadcastSystemState();
+    }
+  });
 
   socket.on("staff_join", async ({ username, role, desiredMode }) => {
     const counts = getLiveCounts();
@@ -339,9 +438,26 @@ io.on("connection", (socket) => {
     broadcastSystemState();
   });
 
-  socket.on("broadcaster_now_playing", ({ trackName }) => {
+  socket.on("studio_video_state", ({ active, mode } = {}) => {
+    studioVideoActive = Boolean(active);
+    studioVideoMode = studioVideoActive ? (mode || "camera") : "none";
+    io.emit("studio_video_updated", {
+      active: studioVideoActive,
+      mode: studioVideoMode,
+      broadcasterSocketId: socket.id
+    });
+    broadcastSystemState();
+  });
+
+  socket.on("broadcaster_now_playing", ({ trackName, artist, album } = {}) => {
     nowPlayingTrack = String(trackName || "").trim();
-    io.emit("now_playing_track", { trackName: nowPlayingTrack });
+    nowPlayingArtist = String(artist || "").trim() || "לא ידוע";
+    nowPlayingAlbum = String(album || "").trim() || "לא ידוע";
+    io.emit("now_playing_track", {
+      trackName: nowPlayingTrack,
+      artist: nowPlayingArtist,
+      album: nowPlayingAlbum
+    });
     broadcastSystemState();
   });
 
@@ -400,7 +516,7 @@ io.on("connection", (socket) => {
     }
   });
 
-  socket.on("producer_answer_line", ({ lineId, callerSocketId }) => {
+  socket.on("producer_answer_line", ({ lineId, callerSocketId, greenRoomOnly = false }) => {
     const staff = connectedStaff.get(socket.id);
     if (!staff || !["producer", "admin", "main_admin"].includes(staff.role)) return;
     const line = callLines[lineId];
@@ -410,13 +526,30 @@ io.on("connection", (socket) => {
     if (idx === -1) return;
     const [caller] = waitingCallers.splice(idx, 1);
 
-    line.status = "screening_producer";
+    line.status = greenRoomOnly ? "green_room" : "screening_producer";
     line.callerSocketId = caller.socketId;
     line.callerName = caller.name;
     line.callerTopic = caller.topic;
     line.mutedForBroadcaster = true;
 
-    io.to(caller.socketId).emit("call_connected_to_producer", { lineId });
+    io.to(caller.socketId).emit("call_connected_to_producer", {
+      lineId,
+      stage: line.status
+    });
+    broadcastSystemState();
+  });
+
+  socket.on("producer_move_to_screening", ({ lineId }) => {
+    const staff = connectedStaff.get(socket.id);
+    if (!staff || !["producer", "admin", "main_admin"].includes(staff.role)) return;
+    const line = callLines[lineId];
+    if (!line || line.status === "free") return;
+
+    line.status = "screening_producer";
+    line.mutedForBroadcaster = true;
+    if (line.callerSocketId) {
+      io.to(line.callerSocketId).emit("call_connected_to_producer", { lineId, stage: "screening_producer" });
+    }
     broadcastSystemState();
   });
 
@@ -424,7 +557,7 @@ io.on("connection", (socket) => {
     const staff = connectedStaff.get(socket.id);
     if (!staff || !["producer", "admin", "main_admin"].includes(staff.role)) return;
     const line = callLines[lineId];
-    if (!line || line.status !== "screening_producer") return;
+    if (!line || line.status === "free") return;
 
     line.status = "with_broadcaster";
     line.mutedForBroadcaster = false;
@@ -467,10 +600,13 @@ io.on("connection", (socket) => {
 
   socket.on("disconnect", () => {
     connectedStaff.delete(socket.id);
+    if (connectedListeners.has(socket.id)) {
+      connectedListeners.delete(socket.id);
+    }
     const wIdx = waitingCallers.findIndex((c) => c.socketId === socket.id);
     if (wIdx !== -1) waitingCallers.splice(wIdx, 1);
 
-    for (const id of [1, 2, 3, 4]) {
+    for (const id of LINE_IDS) {
       if (callLines[id].callerSocketId === socket.id) {
         callLines[id].status = "free";
         callLines[id].callerSocketId = null;
