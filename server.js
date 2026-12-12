@@ -42,8 +42,10 @@ let nowPlayingArtist = "לא ידוע";
 let nowPlayingAlbum = "לא ידוע";
 let peakListeners = 0;
 let studioVideoActive = false;
-let studioVideoMode = "none"; // "none" | "camera" | "screen"
+let studioVideoMode = "none";
 let schedulesList = [];
+let driveRecordingsList = [];
+let activePoll = null; // { id, question, options: [{ label, votes }], voterSocketIds: [] }
 
 const connectedStaff = new Map();
 const connectedListeners = new Map();
@@ -52,7 +54,7 @@ const callLines = {};
 for (const id of LINE_IDS) {
   callLines[id] = {
     id,
-    status: "free", // "free" | "green_room" | "screening_producer" | "with_broadcaster"
+    status: "free",
     callerSocketId: null,
     callerName: "",
     callerTopic: "",
@@ -93,6 +95,15 @@ function buildPublicState() {
     studioVideoActive,
     studioVideoMode,
     schedules: schedulesList,
+    driveRecordings: driveRecordingsList,
+    activePoll: activePoll
+      ? {
+          id: activePoll.id,
+          question: activePoll.question,
+          options: activePoll.options,
+          totalVotes: activePoll.options.reduce((acc, o) => acc + o.votes, 0)
+        }
+      : null,
     liveListeners: connectedListeners.size,
     peakListeners,
     liveProducers: counts.liveProducers,
@@ -125,6 +136,16 @@ async function refreshSchedulesFromScript() {
     const data = await callAppsScript({ action: "list_schedules" });
     if (data && data.success && Array.isArray(data.schedules)) {
       schedulesList = data.schedules;
+    }
+  } catch (_) {}
+}
+
+async function refreshRecordingsFromScript() {
+  try {
+    if (!APPS_SCRIPT_URL) return;
+    const data = await callAppsScript({ action: "list_drive_recordings" });
+    if (data && data.success && Array.isArray(data.recordings)) {
+      driveRecordingsList = data.recordings;
     }
   } catch (_) {}
 }
@@ -202,12 +223,35 @@ app.post("/api/drive/upload", async (req, res) => {
   }
 });
 
+app.post("/api/recordings/save", async (req, res) => {
+  try {
+    const data = await callAppsScript({ action: "save_recording_to_drive", ...req.body });
+    if (data && data.success && Array.isArray(data.recordings)) {
+      driveRecordingsList = data.recordings;
+      broadcastSystemState();
+    }
+    res.json(data);
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.post("/api/recordings/list", async (req, res) => {
+  try {
+    await refreshRecordingsFromScript();
+    res.json({ success: true, recordings: driveRecordingsList });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
 app.post("/api/login", async (req, res) => {
   try {
     const { username, password } = req.body;
     const data = await callAppsScript({ action: "login", username, password });
-    if (data && data.success && Array.isArray(data.schedules)) {
-      schedulesList = data.schedules;
+    if (data && data.success) {
+      if (Array.isArray(data.schedules)) schedulesList = data.schedules;
+      if (Array.isArray(data.recordings)) driveRecordingsList = data.recordings;
     }
     res.json(data);
   } catch (err) {
@@ -352,6 +396,49 @@ app.post("/api/quotas/temp", (req, res) => {
 io.on("connection", (socket) => {
   socket.emit("system_state", buildPublicState());
 
+  socket.on("create_poll", ({ question, options } = {}) => {
+    const staff = connectedStaff.get(socket.id);
+    if (!staff) return;
+    const q = String(question || "").trim();
+    const cleanOpts = Array.isArray(options)
+      ? options.map((o) => String(o || "").trim()).filter(Boolean)
+      : [];
+    if (!q || cleanOpts.length < 2) return;
+
+    activePoll = {
+      id: `poll_${Date.now()}`,
+      question: q,
+      options: cleanOpts.map((label) => ({ label, votes: 0 })),
+      voterSocketIds: []
+    };
+    broadcastSystemState();
+  });
+
+  socket.on("vote_poll", ({ optionIndex } = {}) => {
+    if (!activePoll) return;
+    const idx = Number(optionIndex);
+    if (Number.isNaN(idx) || idx < 0 || idx >= activePoll.options.length) return;
+    if (activePoll.voterSocketIds.includes(socket.id)) return;
+
+    activePoll.voterSocketIds.push(socket.id);
+    activePoll.options[idx].votes += 1;
+    broadcastSystemState();
+  });
+
+  socket.on("close_poll", () => {
+    const staff = connectedStaff.get(socket.id);
+    if (!staff) return;
+    activePoll = null;
+    broadcastSystemState();
+  });
+
+  socket.on("trigger_sound_fx", ({ fxKey, fxLabel } = {}) => {
+    io.emit("sound_fx_triggered", {
+      fxKey: String(fxKey || ""),
+      fxLabel: String(fxLabel || "אפקט")
+    });
+  });
+
   socket.on("listener_join", ({ name } = {}) => {
     connectedListeners.set(socket.id, {
       socketId: socket.id,
@@ -385,9 +472,8 @@ io.on("connection", (socket) => {
       }
     }
 
-    if (!schedulesList.length) {
-      await refreshSchedulesFromScript();
-    }
+    if (!schedulesList.length) await refreshSchedulesFromScript();
+    if (!driveRecordingsList.length) await refreshRecordingsFromScript();
 
     connectedStaff.set(socket.id, {
       socketId: socket.id,
@@ -620,6 +706,7 @@ io.on("connection", (socket) => {
 });
 
 refreshSchedulesFromScript();
+refreshRecordingsFromScript();
 
 const PORT = process.env.PORT || 3000;
 server.listen(PORT, () => {
