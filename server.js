@@ -45,7 +45,20 @@ let studioVideoActive = false;
 let studioVideoMode = "none";
 let schedulesList = [];
 let driveRecordingsList = [];
-let activePoll = null; // { id, question, options: [{ label, votes }], voterSocketIds: [] }
+let driveVideosList = [];
+let activePoll = null;
+
+let videoBroadcastState = {
+  layoutMode: "single", // "single" | "split"
+  videoFilter: "none", // "none" | "grayscale" | "contrast" | "night"
+  beRightBack: false,
+  primaryAudioSource: "mixer", // "mixer" | "video"
+  videoQuality: "720p", // "360p" | "720p" | "1080p"
+  videoFps: 24,
+  mirrorCamera: false,
+  activeClip: null, // { id, name, streamUrl, playing, muted }
+  liveOverlays: [] // מוצג למאזינים רק לאחר לחיצה על "שדר שכבה"
+};
 
 const connectedStaff = new Map();
 const connectedListeners = new Map();
@@ -94,8 +107,10 @@ function buildPublicState() {
     nowPlayingAlbum: nowPlayingAlbum || "לא ידוע",
     studioVideoActive,
     studioVideoMode,
+    videoBroadcastState,
     schedules: schedulesList,
     driveRecordings: driveRecordingsList,
+    driveVideos: driveVideosList,
     activePoll: activePoll
       ? {
           id: activePoll.id,
@@ -150,6 +165,16 @@ async function refreshRecordingsFromScript() {
   } catch (_) {}
 }
 
+async function refreshVideosFromScript() {
+  try {
+    if (!APPS_SCRIPT_URL) return;
+    const data = await callAppsScript({ action: "list_drive_videos" });
+    if (data && data.success && Array.isArray(data.videos)) {
+      driveVideosList = data.videos;
+    }
+  } catch (_) {}
+}
+
 app.get("/", (req, res) => {
   res.send("Radio Shimon Live Server is Running");
 });
@@ -186,7 +211,7 @@ app.get("/api/drive/stream/:fileId", async (req, res) => {
 
     if (upstream && upstream.body) {
       res.setHeader("Access-Control-Allow-Origin", "*");
-      res.setHeader("Content-Type", upstream.headers.get("content-type") || "audio/mpeg");
+      res.setHeader("Content-Type", upstream.headers.get("content-type") || "application/octet-stream");
       const contentLength = upstream.headers.get("content-length");
       const contentRange = upstream.headers.get("content-range");
       const acceptRanges = upstream.headers.get("accept-ranges");
@@ -202,13 +227,13 @@ app.get("/api/drive/stream/:fileId", async (req, res) => {
     if (fallback && fallback.success && fallback.base64) {
       const buf = Buffer.from(fallback.base64, "base64");
       res.setHeader("Access-Control-Allow-Origin", "*");
-      res.setHeader("Content-Type", fallback.mimeType || "audio/mpeg");
+      res.setHeader("Content-Type", fallback.mimeType || "application/octet-stream");
       res.setHeader("Content-Length", buf.length);
       res.status(200).send(buf);
       return;
     }
 
-    res.status(502).send("Unable to stream Drive audio");
+    res.status(502).send("Unable to stream Drive media");
   } catch (err) {
     res.status(500).send(err.message || "Stream proxy error");
   }
@@ -218,6 +243,28 @@ app.post("/api/drive/upload", async (req, res) => {
   try {
     const data = await callAppsScript({ action: "upload_audio_file", ...req.body });
     res.json(data);
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.post("/api/videos/upload", async (req, res) => {
+  try {
+    const data = await callAppsScript({ action: "upload_video_file", ...req.body });
+    if (data && data.success && Array.isArray(data.videos)) {
+      driveVideosList = data.videos;
+      broadcastSystemState();
+    }
+    res.json(data);
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.post("/api/videos/list", async (req, res) => {
+  try {
+    await refreshVideosFromScript();
+    res.json({ success: true, videos: driveVideosList });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
@@ -252,6 +299,7 @@ app.post("/api/login", async (req, res) => {
     if (data && data.success) {
       if (Array.isArray(data.schedules)) schedulesList = data.schedules;
       if (Array.isArray(data.recordings)) driveRecordingsList = data.recordings;
+      if (Array.isArray(data.videos)) driveVideosList = data.videos;
     }
     res.json(data);
   } catch (err) {
@@ -396,6 +444,30 @@ app.post("/api/quotas/temp", (req, res) => {
 io.on("connection", (socket) => {
   socket.emit("system_state", buildPublicState());
 
+  socket.on("update_video_broadcast_state", (patch = {}) => {
+    const staff = connectedStaff.get(socket.id);
+    if (!staff) return;
+    if (typeof patch.layoutMode === "string") videoBroadcastState.layoutMode = patch.layoutMode;
+    if (typeof patch.videoFilter === "string") videoBroadcastState.videoFilter = patch.videoFilter;
+    if (typeof patch.beRightBack === "boolean") videoBroadcastState.beRightBack = patch.beRightBack;
+    if (typeof patch.primaryAudioSource === "string") videoBroadcastState.primaryAudioSource = patch.primaryAudioSource;
+    if (typeof patch.videoQuality === "string") videoBroadcastState.videoQuality = patch.videoQuality;
+    if (typeof patch.videoFps === "number") videoBroadcastState.videoFps = patch.videoFps;
+    if (typeof patch.mirrorCamera === "boolean") videoBroadcastState.mirrorCamera = patch.mirrorCamera;
+    if (patch.activeClip !== undefined) videoBroadcastState.activeClip = patch.activeClip;
+    if (Array.isArray(patch.liveOverlays)) {
+      videoBroadcastState.liveOverlays = patch.liveOverlays.map((ov) => ({
+        id: String(ov.id || `ov_${Date.now()}`),
+        text: String(ov.text || "").slice(0, 120),
+        x: Math.max(0, Math.min(95, Number(ov.x ?? 50))),
+        y: Math.max(0, Math.min(95, Number(ov.y ?? 80))),
+        color: String(ov.color || "#ffffff"),
+        bgColor: String(ov.bgColor || "rgba(15, 23, 42, 0.85)")
+      }));
+    }
+    broadcastSystemState();
+  });
+
   socket.on("create_poll", ({ question, options } = {}) => {
     const staff = connectedStaff.get(socket.id);
     if (!staff) return;
@@ -474,6 +546,7 @@ io.on("connection", (socket) => {
 
     if (!schedulesList.length) await refreshSchedulesFromScript();
     if (!driveRecordingsList.length) await refreshRecordingsFromScript();
+    if (!driveVideosList.length) await refreshVideosFromScript();
 
     connectedStaff.set(socket.id, {
       socketId: socket.id,
@@ -707,6 +780,7 @@ io.on("connection", (socket) => {
 
 refreshSchedulesFromScript();
 refreshRecordingsFromScript();
+refreshVideosFromScript();
 
 const PORT = process.env.PORT || 3000;
 server.listen(PORT, () => {
