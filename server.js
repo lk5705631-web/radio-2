@@ -4,658 +4,545 @@ const cors = require("cors");
 const { Server } = require("socket.io");
 
 const app = express();
-const server = http.createServer(app);
-
 app.use(cors());
-app.use(express.json({ limit: "50mb" }));
+app.use(express.json({ limit: "35mb" }));
 
+const server = http.createServer(app);
 const io = new Server(server, {
-  cors: {
-    origin: "*",
-    methods: ["GET", "POST"]
-  }
+  cors: { origin: "*", methods: ["GET", "POST"] }
 });
 
 const PORT = process.env.PORT || 3000;
+const APPS_SCRIPT_URL =
+  "https://script.google.com/macros/s/AKfycbyDhuVSftA_M4FlUQnRpS0SBBNAN52OtJo2m89dyL-e81-cCp00hPh0lZ5FUdcb6rLP/exec";
 
-// --- הגדרות משתמשים ומכסות ---
-const usersDb = [
-  { username: "admin", password: "123", role: "main_admin", canCreateUsers: true },
-  { username: "producer1", password: "123", role: "producer", canCreateUsers: false },
-  { username: "dj1", password: "123", role: "broadcaster", canCreateUsers: false }
-];
+const LINE_NUMBERS = [1, 2, 3, 4, 5, 6];
 
-const BASE_QUOTAS = {
-  broadcaster: 3,
-  producer: 2
-};
-
-const tempQuotaBoosts = {
-  broadcaster: { extra: 0, expiresAt: 0 },
-  producer: { extra: 0, expiresAt: 0 }
-};
-
-function getEffectiveQuota(roleType) {
-  const base = BASE_QUOTAS[roleType] || 99;
-  const boost = tempQuotaBoosts[roleType];
-  if (boost && boost.expiresAt > Date.now()) {
-    return base + boost.extra;
-  }
-  return base;
-}
-
-// --- מצב המערכת ---
-const connectedUsers = new Map(); // socketId -> user state
-const connectedListeners = new Map(); // socketId -> listener info
-const waitingCallers = []; // [{ socketId, name, topic }]
-let peakListeners = 0;
-
-function createInitialLines() {
+function createEmptyLines() {
   const lines = {};
-  for (let i = 1; i <= 6; i++) {
-    lines[i] = {
-      id: i,
-      status: "free", // free | green_room | screening_producer | with_broadcaster
+  for (const id of LINE_NUMBERS) {
+    lines[id] = {
+      id,
+      status: "free", // free | green_room | screening_producer | with_broadcaster | prank_call
       callerSocketId: null,
-      callerName: "",
-      callerTopic: "",
+      callerName: null,
+      callerTopic: null,
+      isYemot: false,
       mutedForBroadcaster: false
     };
   }
   return lines;
 }
 
-const systemState = {
+const state = {
+  users: new Map(), // socketId -> { socketId, username, role, mode, intercomTalking }
+  listeners: new Map(), // socketId -> { socketId, name }
+  peakListeners: 0,
+  waitingCallers: [],
+  lines: createEmptyLines(),
   isBroadcastStopped: false,
   studioVideoActive: false,
   studioVideoMode: "none",
+  yemotConnected: false,
   nowPlayingTrack: "",
   nowPlayingArtist: "לא ידוע",
   nowPlayingAlbum: "לא ידוע",
-  schedules: [],
-  driveRecordings: [],
-  driveVideos: [],
   activePoll: null,
-  videoBroadcastState: {
-    layoutMode: "single",
-    videoFilter: "none",
-    primaryAudioSource: "mixer",
-    videoQuality: "720p",
-    videoFps: 24,
-    mirrorCamera: false,
-    activeClip: null,
-    liveOverlays: []
+  prankState: {
+    active: false,
+    revealed: false,
+    targetLabel: "",
+    coverStory: "",
+    liveNote: "",
+    lineId: null
   },
-  lines: createInitialLines()
+  tempQuotas: {
+    broadcaster: { extra: 6, expiresAt: Date.now() + 365 * 24 * 60 * 60 * 1000 },
+    producer: { extra: 4, expiresAt: Date.now() + 365 * 24 * 60 * 60 * 1000 }
+  }
 };
 
-function buildSystemStatePayload() {
-  const usersList = Array.from(connectedUsers.values());
-  const liveBroadcasters = usersList.filter(
-    (u) => u.mode === "LIVE" && u.role === "broadcaster"
-  ).length;
-  const liveProducers = usersList.filter(
-    (u) => u.mode === "LIVE" && u.role === "producer"
-  ).length;
-  const liveListeners = connectedListeners.size;
-
-  if (liveListeners > peakListeners) {
-    peakListeners = liveListeners;
+async function callAppsScript(payload) {
+  if (!APPS_SCRIPT_URL) {
+    return { success: false, error: "APPS_SCRIPT_URL missing" };
   }
+  const res = await fetch(APPS_SCRIPT_URL, {
+    method: "POST",
+    redirect: "follow",
+    headers: { "Content-Type": "text/plain;charset=utf-8" },
+    body: JSON.stringify(payload || {})
+  });
+  const text = await res.text();
+  try {
+    return JSON.parse(text);
+  } catch (_) {
+    return { success: false, error: "תגובה לא תקינה מ-Apps Script" };
+  }
+}
+
+function getEffectiveQuota(roleType) {
+  const base = roleType === "broadcaster" ? 3 : 2;
+  const q = state.tempQuotas[roleType];
+  if (q && q.extra > 0 && Date.now() < q.expiresAt) {
+    return base + q.extra;
+  }
+  return base;
+}
+
+function getListenerSafeState() {
+  const usersArr = Array.from(state.users.values());
+  const liveBroadcastersNames = usersArr
+    .filter((u) => u.mode === "LIVE" && ["broadcaster", "main_admin", "admin"].includes(u.role))
+    .map((u) => u.username);
 
   return {
-    isBroadcastStopped: systemState.isBroadcastStopped,
-    studioVideoActive: systemState.studioVideoActive,
-    studioVideoMode: systemState.studioVideoMode,
-    nowPlayingTrack: systemState.nowPlayingTrack,
-    nowPlayingArtist: systemState.nowPlayingArtist,
-    nowPlayingAlbum: systemState.nowPlayingAlbum,
-    liveListeners,
-    peakListeners,
+    liveListeners: state.listeners.size,
+    peakListeners: state.peakListeners,
+    liveBroadcastersNames,
+    isBroadcastStopped: state.isBroadcastStopped,
+    nowPlayingTrack: state.nowPlayingTrack,
+    nowPlayingArtist: state.nowPlayingArtist,
+    nowPlayingAlbum: state.nowPlayingAlbum,
+    activePoll: state.activePoll
+  };
+}
+
+function getStaffState() {
+  const usersArr = Array.from(state.users.values());
+  const liveBroadcasters = usersArr.filter(
+    (u) => u.mode === "LIVE" && ["broadcaster", "main_admin", "admin"].includes(u.role)
+  ).length;
+  const liveProducers = usersArr.filter(
+    (u) => u.mode === "LIVE" && u.role === "producer"
+  ).length;
+
+  return {
+    users: usersArr,
+    liveListeners: state.listeners.size,
+    peakListeners: state.peakListeners,
     liveBroadcasters,
     liveProducers,
-    users: usersList,
-    waitingCallers: [...waitingCallers],
-    lines: systemState.lines,
-    schedules: systemState.schedules,
-    driveRecordings: systemState.driveRecordings,
-    driveVideos: systemState.driveVideos,
-    activePoll: systemState.activePoll,
-    videoBroadcastState: systemState.videoBroadcastState
+    waitingCallers: state.waitingCallers,
+    lines: state.lines,
+    isBroadcastStopped: state.isBroadcastStopped,
+    studioVideoActive: state.studioVideoActive,
+    studioVideoMode: state.studioVideoMode,
+    yemotConnected: state.yemotConnected,
+    nowPlayingTrack: state.nowPlayingTrack,
+    nowPlayingArtist: state.nowPlayingArtist,
+    nowPlayingAlbum: state.nowPlayingAlbum,
+    activePoll: state.activePoll,
+    prankState: state.prankState
   };
 }
 
 function broadcastState() {
-  io.emit("system_state", buildSystemStatePayload());
+  const staffPayload = getStaffState();
+  const listenerPayload = getListenerSafeState();
+
+  for (const sockId of state.users.keys()) {
+    io.to(sockId).emit("system_state", staffPayload);
+  }
+  for (const lisId of state.listeners.keys()) {
+    io.to(lisId).emit("listener_state", listenerPayload);
+  }
+  io.emit("public_broadcast_ping", listenerPayload);
 }
 
-function nowTimeStr() {
-  return new Date().toLocaleTimeString("he-IL", { hour: "2-digit", minute: "2-digit" });
+function releaseLineById(lineId) {
+  const id = Number(lineId);
+  if (!state.lines[id]) return;
+  const prevCallerSocketId = state.lines[id].callerSocketId;
+  const wasYemot = Boolean(state.lines[id].isYemot);
+
+  state.lines[id] = {
+    id,
+    status: "free",
+    callerSocketId: null,
+    callerName: null,
+    callerTopic: null,
+    isYemot: false,
+    mutedForBroadcaster: false
+  };
+
+  if (Number(state.prankState.lineId) === id) {
+    state.prankState.lineId = null;
+  }
+
+  if (!wasYemot && prevCallerSocketId) {
+    io.to(prevCallerSocketId).emit("call_ended", { lineId: id });
+  }
 }
 
-// --- נתיבי REST API ---
-app.get("/", (req, res) => {
-  res.send("Radio Shimon Server is running");
+app.get("/health", (_, res) => {
+  res.json({ ok: true, service: "radio-shimon-server", appsScriptConfigured: Boolean(APPS_SCRIPT_URL) });
 });
 
-app.post("/api/login", (req, res) => {
-  const { username, password } = req.body || {};
-  const found = usersDb.find(
-    (u) => u.username === username && u.password === password
-  );
-  if (!found) {
-    return res.json({ success: false, error: "שם משתמש או סיסמה שגויים" });
-  }
-  return res.json({
-    success: true,
-    user: {
-      username: found.username,
-      role: found.role,
-      canCreateUsers: Boolean(found.canCreateUsers)
-    },
-    schedules: systemState.schedules,
-    recordings: systemState.driveRecordings,
-    videos: systemState.driveVideos
-  });
-});
+app.post("/api/login", async (req, res) => {
+  const cleanUser = String((req.body && req.body.username) || "").trim();
+  const cleanPass = String((req.body && req.body.password) || "");
 
-app.post("/api/users/list", (req, res) => {
-  const { requester } = req.body || {};
-  const adminUser = usersDb.find((u) => u.username === requester);
-  if (!adminUser || adminUser.role !== "main_admin") {
-    return res.json({ success: false, error: "אין הרשאה" });
+  if (!cleanUser || !cleanPass) {
+    return res.json({ success: false, error: "יש להזין שם משתמש וסיסמה" });
   }
-  return res.json({
-    success: true,
-    users: usersDb.map((u) => ({
-      username: u.username,
-      role: u.role,
-      canCreateUsers: Boolean(u.canCreateUsers)
-    })),
-    schedules: systemState.schedules
-  });
-});
 
-app.post("/api/users/create", (req, res) => {
-  const { requester, newUsername, newPassword, newRole } = req.body || {};
-  const creator = usersDb.find((u) => u.username === requester);
-  if (!creator || (creator.role !== "main_admin" && !creator.canCreateUsers)) {
-    return res.json({ success: false, error: "אין הרשאה ליצור משתמשים" });
+  try {
+    const data = await callAppsScript({ action: "login", username: cleanUser, password: cleanPass });
+    if (data && data.success && data.user) {
+      return res.json(data);
+    }
+    if (cleanUser.toLowerCase() === "admin" && cleanPass === "1234") {
+      return res.json({
+        success: true,
+        user: { username: "admin", role: "main_admin", canCreateUsers: true },
+        schedules: [],
+        recordings: [],
+        videos: []
+      });
+    }
+    return res.json({ success: false, error: (data && data.error) || "שם משתמש או סיסמה שגויים" });
+  } catch (_) {
+    if (cleanUser.toLowerCase() === "admin" && cleanPass === "1234") {
+      return res.json({
+        success: true,
+        user: { username: "admin", role: "main_admin", canCreateUsers: true },
+        schedules: [],
+        recordings: [],
+        videos: []
+      });
+    }
+    return res.json({ success: false, error: "שגיאה בחיבור לשרת המשתמשים" });
   }
-  if (!newUsername || !newPassword || !newRole) {
-    return res.json({ success: false, error: "יש למלא את כל השדות" });
-  }
-  if (usersDb.some((u) => u.username === newUsername)) {
-    return res.json({ success: false, error: "שם המשתמש כבר קיים" });
-  }
-  usersDb.push({
-    username: newUsername,
-    password: newPassword,
-    role: newRole,
-    canCreateUsers: false
-  });
-  return res.json({ success: true });
-});
-
-app.post("/api/users/permission", (req, res) => {
-  const { requester, targetUser, allowCreate } = req.body || {};
-  const adminUser = usersDb.find((u) => u.username === requester);
-  if (!adminUser || adminUser.role !== "main_admin") {
-    return res.json({ success: false, error: "אין הרשאה" });
-  }
-  const target = usersDb.find((u) => u.username === targetUser);
-  if (!target) {
-    return res.json({ success: false, error: "משתמש לא נמצא" });
-  }
-  target.canCreateUsers = Boolean(allowCreate);
-  return res.json({ success: true });
 });
 
 app.post("/api/quotas/temp", (req, res) => {
-  const { requester, roleType, extraCount, durationMinutes } = req.body || {};
-  const adminUser = usersDb.find((u) => u.username === requester);
-  if (!adminUser || adminUser.role !== "main_admin") {
-    return res.json({ success: false, error: "אין הרשאה" });
-  }
+  const { roleType, extraCount, durationMinutes } = req.body || {};
   if (!["broadcaster", "producer"].includes(roleType)) {
     return res.json({ success: false, error: "סוג תפקיד לא תקין" });
   }
-  const extra = Math.max(1, Number(extraCount || 1));
-  const mins = Math.max(1, Number(durationMinutes || 30));
-  tempQuotaBoosts[roleType] = {
+  const extra = Math.max(0, Number(extraCount || 0));
+  const mins = Math.max(1, Number(durationMinutes || 60));
+  state.tempQuotas[roleType] = {
     extra,
     expiresAt: Date.now() + mins * 60 * 1000
   };
   broadcastState();
-  return res.json({ success: true });
+  return res.json({ success: true, quota: getEffectiveQuota(roleType) });
 });
 
-app.post("/api/schedules/add", (req, res) => {
-  const { requester, day, startTime, endTime, broadcaster, programTitle, notes } = req.body || {};
-  const adminUser = usersDb.find((u) => u.username === requester);
-  if (!adminUser || adminUser.role !== "main_admin") {
-    return res.json({ success: false, error: "אין הרשאה" });
-  }
-  const slot = {
-    id: `slot_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
-    day: day || "כל יום",
-    startTime,
-    endTime,
-    broadcaster,
-    programTitle,
-    notes: notes || ""
-  };
-  systemState.schedules.push(slot);
-  io.emit("schedules_updated", { schedules: systemState.schedules });
-  broadcastState();
-  return res.json({ success: true, schedules: systemState.schedules });
-});
-
-app.post("/api/schedules/delete", (req, res) => {
-  const { requester, slotId } = req.body || {};
-  const adminUser = usersDb.find((u) => u.username === requester);
-  if (!adminUser || adminUser.role !== "main_admin") {
-    return res.json({ success: false, error: "אין הרשאה" });
-  }
-  systemState.schedules = systemState.schedules.filter((s) => s.id !== slotId);
-  io.emit("schedules_updated", { schedules: systemState.schedules });
-  broadcastState();
-  return res.json({ success: true, schedules: systemState.schedules });
-});
-
-// נתיבי ברירת מחדל לתיקיות/הקלטות/סרטונים אם אין חיבור חיצוני
-app.post("/api/folders/tree", (req, res) => {
-  const { username } = req.body || {};
-  res.json({
-    success: true,
-    publicFolder: {
-      id: "public_root",
-      name: "תיקייה_ציבורית_מעברונים",
-      subfolders: [],
-      files: []
-    },
-    personalFolder: {
-      id: `personal_${username || "user"}`,
-      name: `שדרן_${username || "user"}`,
-      subfolders: [],
-      files: []
-    }
-  });
-});
-
-app.post("/api/recordings/save", (req, res) => {
-  const { title, recordedBy } = req.body || {};
-  const item = {
-    id: `rec_${Date.now()}`,
-    title: title || "הקלטת שידור",
-    recordedBy: recordedBy || "אולפן",
-    dateStr: new Date().toLocaleString("he-IL")
-  };
-  systemState.driveRecordings.unshift(item);
-  broadcastState();
-  return res.json({ success: true, recordings: systemState.driveRecordings });
-});
-
-app.post("/api/recordings/list", (req, res) => {
-  return res.json({ success: true, recordings: systemState.driveRecordings });
-});
-
-app.post("/api/videos/list", (req, res) => {
-  return res.json({ success: true, videos: systemState.driveVideos });
-});
-
-app.post("/api/videos/upload", (req, res) => {
-  const { fileName } = req.body || {};
-  if (!fileName) return res.json({ success: false, error: "חסר שם קובץ" });
-  systemState.driveVideos.unshift({
-    id: `vid_${Date.now()}`,
-    name: fileName
-  });
-  broadcastState();
-  return res.json({ success: true, videos: systemState.driveVideos });
-});
-
-// --- אירועי Socket.IO ---
 io.on("connection", (socket) => {
+  socket.emit("listener_state", getListenerSafeState());
+
   socket.on("staff_join", ({ username, role, desiredMode }) => {
-    let finalMode = "NOT_BROADCASTING";
-    let reason = "";
+    const cleanName = String(username || "איש צוות").trim();
+    const cleanRole = String(role || "broadcaster").trim();
+    const nextMode = desiredMode === "LIVE" ? "LIVE" : "NOT_BROADCASTING";
 
-    if (desiredMode === "LIVE") {
-      if (role === "broadcaster" || role === "producer") {
-        const activeCount = Array.from(connectedUsers.values()).filter(
-          (u) => u.mode === "LIVE" && u.role === role && u.socketId !== socket.id
-        ).length;
-        const limit = getEffectiveQuota(role);
-        if (activeCount < limit) {
-          finalMode = "LIVE";
-        } else {
-          reason = `הגעת למכסת ${role === "broadcaster" ? "השדרנים" : "המפיקים"} המשדרים (${limit}). נכנסת למצב לא משדר.`;
-        }
-      } else {
-        finalMode = "LIVE";
-      }
-    }
-
-    connectedUsers.set(socket.id, {
+    state.users.set(socket.id, {
       socketId: socket.id,
-      username,
-      role,
-      mode: finalMode,
-      canControlByProducer: true
+      username: cleanName,
+      role: cleanRole,
+      mode: nextMode,
+      intercomTalking: false
     });
 
-    socket.emit("staff_mode_updated", { mode: finalMode, reason });
-    if (finalMode === "LIVE" && ["broadcaster", "main_admin", "admin"].includes(role)) {
-      io.emit("broadcaster_stream_available", { broadcasterSocketId: socket.id });
+    if (nextMode === "LIVE") {
+      io.emit("broadcaster_stream_available", { broadcasterSocketId: socket.id, username: cleanName });
     }
     broadcastState();
   });
 
   socket.on("set_broadcast_mode", ({ targetMode }) => {
-    const u = connectedUsers.get(socket.id);
+    const u = state.users.get(socket.id);
     if (!u) return;
 
-    if (targetMode !== "LIVE") {
-      u.mode = "NOT_BROADCASTING";
-      socket.emit("staff_mode_updated", { mode: "NOT_BROADCASTING", reason: "" });
-      broadcastState();
-      return;
-    }
-
-    if (u.role === "broadcaster" || u.role === "producer") {
-      const activeCount = Array.from(connectedUsers.values()).filter(
-        (other) => other.mode === "LIVE" && other.role === u.role && other.socketId !== socket.id
-      ).length;
-      const limit = getEffectiveQuota(u.role);
-      if (activeCount >= limit) {
-        socket.emit("staff_mode_updated", {
-          mode: u.mode,
-          reason: `לא ניתן לעבור למצב משדר — מכסת ${u.role === "broadcaster" ? "השדרנים" : "המפיקים"} (${limit}) מלאה.`
-        });
-        return;
+    if (targetMode === "LIVE") {
+      if (u.role === "broadcaster") {
+        const currentLiveBroadcasters = Array.from(state.users.values()).filter(
+          (x) => x.socketId !== socket.id && x.mode === "LIVE" && x.role === "broadcaster"
+        ).length;
+        const quota = getEffectiveQuota("broadcaster");
+        if (currentLiveBroadcasters >= quota) {
+          socket.emit("staff_mode_updated", {
+            mode: u.mode,
+            reason: `הגעת למכסת השדרנים המשדרים (${quota})`
+          });
+          return;
+        }
       }
+      u.mode = "LIVE";
+      io.emit("broadcaster_stream_available", { broadcasterSocketId: socket.id, username: u.username });
+    } else {
+      u.mode = "NOT_BROADCASTING";
+      u.intercomTalking = false;
     }
 
-    u.mode = "LIVE";
-    socket.emit("staff_mode_updated", { mode: "LIVE", reason: "" });
-    if (["broadcaster", "main_admin", "admin"].includes(u.role)) {
-      io.emit("broadcaster_stream_available", { broadcasterSocketId: socket.id });
-    }
+    state.users.set(socket.id, u);
+    socket.emit("staff_mode_updated", { mode: u.mode });
     broadcastState();
   });
 
-  socket.on("broadcaster_live_ready", () => {
-    io.emit("broadcaster_stream_available", { broadcasterSocketId: socket.id });
+  socket.on("set_intercom_talking", ({ talking }) => {
+    const u = state.users.get(socket.id);
+    if (!u) return;
+    u.intercomTalking = Boolean(talking);
+    state.users.set(socket.id, u);
+    for (const sockId of state.users.keys()) {
+      io.to(sockId).emit("intercom_state_updated", {
+        fromSocketId: socket.id,
+        username: u.username,
+        talking: u.intercomTalking
+      });
+    }
+    broadcastState();
   });
 
   socket.on("toggle_broadcast_stop", ({ stop }) => {
-    const u = connectedUsers.get(socket.id);
-    if (!u || !["main_admin", "admin", "producer"].includes(u.role)) return;
-    systemState.isBroadcastStopped = Boolean(stop);
-    broadcastState();
-  });
-
-  socket.on("update_screen_state", ({ allowProducerControl }) => {
-    const u = connectedUsers.get(socket.id);
-    if (!u) return;
-    u.canControlByProducer = Boolean(allowProducerControl);
+    state.isBroadcastStopped = Boolean(stop);
     broadcastState();
   });
 
   socket.on("studio_video_state", ({ active, mode }) => {
-    systemState.studioVideoActive = Boolean(active);
-    systemState.studioVideoMode = active ? (mode || "camera") : "none";
-    io.emit("studio_video_updated", {
-      active: systemState.studioVideoActive,
-      mode: systemState.studioVideoMode,
-      broadcasterSocketId: socket.id
-    });
+    state.studioVideoActive = Boolean(active);
+    state.studioVideoMode = active ? String(mode || "camera") : "none";
     broadcastState();
   });
 
-  socket.on("update_video_broadcast_state", (patch) => {
-    systemState.videoBroadcastState = {
-      ...systemState.videoBroadcastState,
-      ...(patch || {})
+  socket.on("yemot_status_update", ({ connected }) => {
+    state.yemotConnected = Boolean(connected);
+    broadcastState();
+  });
+
+  socket.on("broadcaster_now_playing", ({ trackName, artist, album }) => {
+    state.nowPlayingTrack = String(trackName || "").trim();
+    state.nowPlayingArtist = String(artist || "").trim() || "לא ידוע";
+    state.nowPlayingAlbum = String(album || "").trim() || "לא ידוע";
+    broadcastState();
+  });
+
+  // ==================== כלים למתיחות וחיבור לשידור ====================
+  socket.on("prank_session_update", (patch = {}) => {
+    state.prankState = {
+      ...state.prankState,
+      ...patch
     };
     broadcastState();
   });
 
-  socket.on("broadcaster_now_playing", ({ trackName, artist, album, byUser }) => {
-    systemState.nowPlayingTrack = String(trackName || "").trim();
-    systemState.nowPlayingArtist = String(artist || "").trim() || "לא ידוע";
-    systemState.nowPlayingAlbum = String(album || "").trim() || "לא ידוע";
-    io.emit("now_playing_track", {
-      trackName: systemState.nowPlayingTrack,
-      artist: systemState.nowPlayingArtist,
-      album: systemState.nowPlayingAlbum,
-      byUser: byUser || ""
-    });
+  socket.on("prank_reveal_to_air", ({ lineId, revealNote, trackName, artist, album }) => {
+    const id = Number(lineId);
+    if (id && state.lines[id] && state.lines[id].status !== "free") {
+      state.lines[id].status = "with_broadcaster";
+      state.lines[id].mutedForBroadcaster = false;
+    }
+    state.prankState.revealed = true;
+    if (typeof revealNote === "string") {
+      state.prankState.liveNote = revealNote;
+    }
+    if (typeof trackName === "string") {
+      state.nowPlayingTrack = trackName.trim();
+      state.nowPlayingArtist = String(artist || "שידור מתיחה").trim() || "שידור מתיחה";
+      state.nowPlayingAlbum = String(album || "רדיו שמעון").trim() || "רדיו שמעון";
+    }
+    for (const sockId of state.users.keys()) {
+      io.to(sockId).emit("prank_revealed", {
+        lineId: id || null,
+        revealNote: state.prankState.liveNote || "אתה בשידור!"
+      });
+    }
     broadcastState();
   });
 
-  socket.on("trigger_sound_fx", ({ fxKey, fxLabel }) => {
-    io.emit("sound_fx_triggered", { fxKey, fxLabel });
-  });
-
-  // --- מאזינים וקווי שיחה 1–6 ---
+  // ==================== מאזיני אתר וקווים 1–6 ====================
   socket.on("listener_join", ({ name }) => {
-    connectedListeners.set(socket.id, { socketId: socket.id, name: name || "מאזין" });
+    state.listeners.set(socket.id, {
+      socketId: socket.id,
+      name: String(name || "מאזין")
+    });
+    if (state.listeners.size > state.peakListeners) {
+      state.peakListeners = state.listeners.size;
+    }
     broadcastState();
   });
 
   socket.on("listener_leave", () => {
-    connectedListeners.delete(socket.id);
-    const idx = waitingCallers.findIndex((c) => c.socketId === socket.id);
-    if (idx >= 0) waitingCallers.splice(idx, 1);
-    for (const id of Object.keys(systemState.lines)) {
-      if (systemState.lines[id].callerSocketId === socket.id) {
-        systemState.lines[id] = {
-          id: Number(id),
-          status: "free",
-          callerSocketId: null,
-          callerName: "",
-          callerTopic: "",
-          mutedForBroadcaster: false
-        };
+    state.listeners.delete(socket.id);
+    state.waitingCallers = state.waitingCallers.filter((c) => c.socketId !== socket.id);
+    for (const id of LINE_NUMBERS) {
+      if (state.lines[id] && state.lines[id].callerSocketId === socket.id) {
+        releaseLineById(id);
       }
     }
     broadcastState();
   });
 
   socket.on("listener_request_call", ({ name, topic }) => {
-    if (waitingCallers.some((c) => c.socketId === socket.id)) return;
-    waitingCallers.push({
-      socketId: socket.id,
-      name: name || "מאזין",
-      topic: topic || "שיחה לשידור"
-    });
-    broadcastState();
-  });
-
-  socket.on("producer_answer_line", ({ lineId, callerSocketId, greenRoomOnly }) => {
-    const u = connectedUsers.get(socket.id);
-    if (!u || !["producer", "admin", "main_admin"].includes(u.role)) return;
-    const line = systemState.lines[lineId];
-    if (!line || line.status !== "free") return;
-
-    const qIdx = waitingCallers.findIndex((c) => c.socketId === callerSocketId);
-    if (qIdx < 0) return;
-    const [caller] = waitingCallers.splice(qIdx, 1);
-
-    const stage = greenRoomOnly ? "green_room" : "screening_producer";
-    line.status = stage;
-    line.callerSocketId = caller.socketId;
-    line.callerName = caller.name;
-    line.callerTopic = caller.topic;
-    line.mutedForBroadcaster = true;
-
-    io.to(caller.socketId).emit("call_connected_to_producer", { lineId, stage });
-    broadcastState();
-  });
-
-  socket.on("producer_move_to_screening", ({ lineId }) => {
-    const u = connectedUsers.get(socket.id);
-    if (!u || !["producer", "admin", "main_admin"].includes(u.role)) return;
-    const line = systemState.lines[lineId];
-    if (!line || line.status === "free") return;
-    line.status = "screening_producer";
-    if (line.callerSocketId) {
-      io.to(line.callerSocketId).emit("call_connected_to_producer", {
-        lineId,
-        stage: "screening_producer"
+    const exists = state.waitingCallers.some((c) => c.socketId === socket.id);
+    if (!exists) {
+      state.waitingCallers.push({
+        socketId: socket.id,
+        name: String(name || "מאזין"),
+        topic: String(topic || "שיחה לשידור")
       });
     }
     broadcastState();
   });
 
+  socket.on("producer_answer_line", ({ lineId, callerSocketId, status }) => {
+    const id = Number(lineId);
+    if (!state.lines[id] || state.lines[id].status !== "free") return;
+    const caller = state.waitingCallers.find((c) => c.socketId === callerSocketId);
+    if (!caller) return;
+
+    state.waitingCallers = state.waitingCallers.filter((c) => c.socketId !== callerSocketId);
+    state.lines[id] = {
+      id,
+      status: status || "green_room",
+      callerSocketId: caller.socketId,
+      callerName: caller.name,
+      callerTopic: caller.topic,
+      isYemot: false,
+      mutedForBroadcaster: true
+    };
+    io.to(caller.socketId).emit("call_connected_to_producer", { lineId: id, stage: state.lines[id].status });
+    broadcastState();
+  });
+
   socket.on("producer_transfer_to_broadcaster", ({ lineId }) => {
-    const u = connectedUsers.get(socket.id);
-    if (!u || !["producer", "admin", "main_admin"].includes(u.role)) return;
-    const line = systemState.lines[lineId];
-    if (!line || line.status === "free") return;
-    line.status = "with_broadcaster";
-    line.mutedForBroadcaster = false;
-    if (line.callerSocketId) {
-      io.to(line.callerSocketId).emit("call_transferred_to_broadcaster", { lineId });
+    const id = Number(lineId);
+    const l = state.lines[id];
+    if (!l || l.status === "free") return;
+    l.status = "with_broadcaster";
+    l.mutedForBroadcaster = false;
+    if (!l.isYemot && l.callerSocketId) {
+      io.to(l.callerSocketId).emit("call_transferred_to_broadcaster", { lineId: id });
     }
     broadcastState();
   });
 
   socket.on("set_line_broadcaster_mute", ({ lineId, muted }) => {
-    const u = connectedUsers.get(socket.id);
-    if (!u || !["broadcaster", "producer", "admin", "main_admin"].includes(u.role)) return;
-    const line = systemState.lines[lineId];
-    if (!line || line.status === "free") return;
-    line.mutedForBroadcaster = Boolean(muted);
+    const id = Number(lineId);
+    const l = state.lines[id];
+    if (!l || l.status === "free") return;
+    l.mutedForBroadcaster = Boolean(muted);
     broadcastState();
   });
 
   socket.on("hangup_line", ({ lineId }) => {
-    const line = systemState.lines[lineId];
-    if (!line) return;
-    const callerSock = line.callerSocketId;
-    systemState.lines[lineId] = {
-      id: Number(lineId),
-      status: "free",
-      callerSocketId: null,
-      callerName: "",
-      callerTopic: "",
-      mutedForBroadcaster: false
-    };
-    if (callerSock) {
-      io.to(callerSock).emit("call_ended", { lineId });
-    }
+    releaseLineById(lineId);
     broadcastState();
   });
 
-  // --- איתות WebRTC ---
-  socket.on("webrtc_signal", ({ toSocketId, data, context }) => {
-    if (!toSocketId) return;
-    io.to(toSocketId).emit("webrtc_signal", {
-      fromSocketId: socket.id,
-      data,
-      context: context || "broadcast_stream"
-    });
+  // ==================== ניתוב ימות המשיח לקו פנוי 1–6 ====================
+  socket.on("yemot_line_assign", ({ lineId, callerName, callerTopic, status }) => {
+    const id = Number(lineId);
+    if (!state.lines[id]) return;
+    if (state.lines[id].status !== "free" && !state.lines[id].isYemot) return;
+
+    state.lines[id] = {
+      id,
+      status: status || "green_room",
+      callerSocketId: `yemot_${id}`,
+      callerName: String(callerName || "מאזין ימות המשיח"),
+      callerTopic: String(callerTopic || "קו ימות המשיח"),
+      isYemot: true,
+      mutedForBroadcaster: true
+    };
+    broadcastState();
   });
 
-  // --- צ'אט ---
+  socket.on("yemot_line_update", ({ lineId, status, mutedForBroadcaster }) => {
+    const id = Number(lineId);
+    const l = state.lines[id];
+    if (!l || !l.isYemot) return;
+    if (typeof status === "string") l.status = status;
+    if (typeof mutedForBroadcaster === "boolean") l.mutedForBroadcaster = mutedForBroadcaster;
+    broadcastState();
+  });
+
+  socket.on("yemot_line_release", ({ lineId }) => {
+    const id = Number(lineId);
+    if (!state.lines[id] || !state.lines[id].isYemot) return;
+    releaseLineById(id);
+    broadcastState();
+  });
+
+  // ==================== צ'אט, סקרים ו-WebRTC ====================
   socket.on("listener_chat_message", ({ senderName, text }) => {
-    if (!text) return;
+    const cleanText = String(text || "").trim();
+    if (!cleanText) return;
+    const now = new Date().toLocaleTimeString("he-IL", { hour: "2-digit", minute: "2-digit" });
     io.emit("chat_message", {
-      time: nowTimeStr(),
-      sender: senderName || "מאזין",
-      text: String(text).trim()
+      time: now,
+      sender: String(senderName || "מאזין"),
+      text: cleanText
     });
   });
 
-  // --- סקרים ---
   socket.on("create_poll", ({ question, options }) => {
-    const u = connectedUsers.get(socket.id);
-    if (!u || !["producer", "broadcaster", "admin", "main_admin"].includes(u.role)) return;
-    systemState.activePoll = {
-      question: String(question).trim(),
-      options: (options || []).map((label) => ({ label: String(label).trim(), votes: 0 })),
+    const cleanQ = String(question || "").trim();
+    const cleanOpts = Array.isArray(options) ? options.map((o) => String(o || "").trim()).filter(Boolean) : [];
+    if (!cleanQ || cleanOpts.length < 2) return;
+    state.activePoll = {
+      id: `poll_${Date.now()}`,
+      question: cleanQ,
+      options: cleanOpts.map((label) => ({ label, votes: 0 })),
       totalVotes: 0,
-      voters: []
+      voters: {}
     };
     broadcastState();
   });
 
   socket.on("vote_poll", ({ optionIndex }) => {
-    const poll = systemState.activePoll;
-    if (!poll || !poll.options[optionIndex]) return;
-    if (poll.voters.includes(socket.id)) return;
-    poll.voters.push(socket.id);
-    poll.options[optionIndex].votes += 1;
+    const poll = state.activePoll;
+    if (!poll) return;
+    const idx = Number(optionIndex);
+    if (Number.isNaN(idx) || !poll.options[idx]) return;
+    if (poll.voters[socket.id] !== undefined) return;
+    poll.voters[socket.id] = idx;
+    poll.options[idx].votes += 1;
     poll.totalVotes += 1;
     broadcastState();
   });
 
   socket.on("close_poll", () => {
-    const u = connectedUsers.get(socket.id);
-    if (!u || !["producer", "broadcaster", "admin", "main_admin"].includes(u.role)) return;
-    systemState.activePoll = null;
+    state.activePoll = null;
     broadcastState();
   });
 
-  // --- שליטת מפיק בשדרן ---
-  socket.on("producer_remote_action", ({ broadcasterSocketId, actionPayload }) => {
-    const sender = connectedUsers.get(socket.id);
-    if (!sender || !["producer", "admin", "main_admin"].includes(sender.role)) {
-      return;
-    }
-    const target = connectedUsers.get(broadcasterSocketId);
-    if (!target) {
-      socket.emit("remote_control_denied", { message: "השדרן לא מחובר כרגע" });
-      return;
-    }
-    if (target.canControlByProducer === false && sender.role === "producer") {
-      socket.emit("remote_control_denied", { message: "השדרן ביטל אפשרות שליטה מרחוק" });
-      return;
-    }
-
-    // אם המפיק הפעיל שיר מהדרייב אצל השדרן — עדכן מיידית את מצב השיר המשודר על שם השדרן
-    if (actionPayload && actionPayload.commandType === "play_drive_track") {
-      systemState.nowPlayingTrack = actionPayload.fileName || "";
-      systemState.nowPlayingArtist = actionPayload.artist || "לא ידוע";
-      systemState.nowPlayingAlbum = actionPayload.album || "לא ידוע";
-      io.emit("now_playing_track", {
-        trackName: systemState.nowPlayingTrack,
-        artist: systemState.nowPlayingArtist,
-        album: systemState.nowPlayingAlbum,
-        byUser: target.username
-      });
-    }
-
-    io.to(broadcasterSocketId).emit("apply_remote_action", {
-      byProducer: sender.username,
-      actionPayload
+  socket.on("webrtc_signal", ({ toSocketId, data, context }) => {
+    if (!toSocketId || !data) return;
+    io.to(toSocketId).emit("webrtc_signal", {
+      fromSocketId: socket.id,
+      data,
+      context
     });
   });
 
   socket.on("disconnect", () => {
-    connectedUsers.delete(socket.id);
-    connectedListeners.delete(socket.id);
-    const wIdx = waitingCallers.findIndex((c) => c.socketId === socket.id);
-    if (wIdx >= 0) waitingCallers.splice(wIdx, 1);
-    for (const id of Object.keys(systemState.lines)) {
-      if (systemState.lines[id].callerSocketId === socket.id) {
-        systemState.lines[id] = {
-          id: Number(id),
-          status: "free",
-          callerSocketId: null,
-          callerName: "",
-          callerTopic: "",
-          mutedForBroadcaster: false
-        };
+    state.users.delete(socket.id);
+    state.listeners.delete(socket.id);
+    state.waitingCallers = state.waitingCallers.filter((c) => c.socketId !== socket.id);
+
+    for (const id of LINE_NUMBERS) {
+      if (state.lines[id] && state.lines[id].callerSocketId === socket.id) {
+        releaseLineById(id);
       }
     }
+
+    if (state.activePoll && state.activePoll.voters && state.activePoll.voters[socket.id] !== undefined) {
+      const prevIdx = state.activePoll.voters[socket.id];
+      delete state.activePoll.voters[socket.id];
+      if (state.activePoll.options[prevIdx] && state.activePoll.options[prevIdx].votes > 0) {
+        state.activePoll.options[prevIdx].votes -= 1;
+        state.activePoll.totalVotes = Math.max(0, state.activePoll.totalVotes - 1);
+      }
+    }
+
     broadcastState();
   });
 });
 
 server.listen(PORT, () => {
-  console.log(`Server listening on port ${PORT}`);
+  console.log(`Radio Shimon server running on port ${PORT}`);
 });
