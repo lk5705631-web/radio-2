@@ -62,6 +62,23 @@ const state = {
   }
 };
 
+// לקוחות (ימות המשיח / נגנים) המאזינים לזרם השמע הישיר מ-Render
+const streamClients = new Set();
+
+app.get("/stream", (req, res) => {
+  res.setHeader("Content-Type", "audio/mpeg");
+  res.setHeader("Transfer-Encoding", "chunked");
+  res.setHeader("Cache-Control", "no-cache, no-store");
+  res.setHeader("Connection", "keep-alive");
+  res.flushHeaders?.();
+
+  streamClients.add(res);
+
+  req.on("close", () => {
+    streamClients.delete(res);
+  });
+});
+
 async function callAppsScript(payload) {
   if (!APPS_SCRIPT_URL) {
     return { success: false, error: "APPS_SCRIPT_URL missing" };
@@ -132,7 +149,8 @@ function getStaffState() {
     nowPlayingArtist: state.nowPlayingArtist,
     nowPlayingAlbum: state.nowPlayingAlbum,
     activePoll: state.activePoll,
-    prankState: state.prankState
+    prankState: state.prankState,
+    activeStreamListeners: streamClients.size
   };
 }
 
@@ -175,7 +193,12 @@ function releaseLineById(lineId) {
 }
 
 app.get("/health", (_, res) => {
-  res.json({ ok: true, service: "radio-shimon-server", appsScriptConfigured: Boolean(APPS_SCRIPT_URL) });
+  res.json({
+    ok: true,
+    service: "radio-shimon-server",
+    appsScriptConfigured: Boolean(APPS_SCRIPT_URL),
+    streamClients: streamClients.size
+  });
 });
 
 app.post("/api/login", async (req, res) => {
@@ -232,6 +255,19 @@ app.post("/api/quotas/temp", (req, res) => {
 
 io.on("connection", (socket) => {
   socket.emit("listener_state", getListenerSafeState());
+
+  // הזרמת שמע מהאולפן/מיקסר אל הנתיב /stream עבור הקו
+  socket.on("audio_stream_chunk", (chunk) => {
+    if (!chunk || streamClients.size === 0 || state.isBroadcastStopped) return;
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    for (const clientRes of streamClients) {
+      try {
+        clientRes.write(buf);
+      } catch (_) {
+        streamClients.delete(clientRes);
+      }
+    }
+  });
 
   socket.on("staff_join", ({ username, role, desiredMode }) => {
     const cleanName = String(username || "איש צוות").trim();
